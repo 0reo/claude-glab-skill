@@ -220,6 +220,12 @@ glab ci delete <pipeline-id>
 ```
 
 ### Triggering and Managing Pipelines
+
+> **Note:** `glab ci run` creates a push/api pipeline. If the project uses `workflow:rules` to restrict pipelines to `merge_request_event` only (which is common for feature branches), this will fail silently. Use the MR pipelines API instead:
+> ```bash
+> glab api --method POST "projects/0reo%2Farenaams/merge_requests/104/pipelines"
+> ```
+
 ```bash
 # Run/trigger pipeline
 glab ci run
@@ -227,10 +233,7 @@ glab ci run
 # Run pipeline for specific branch
 glab ci run --branch=develop
 
-# Run pipeline with variables
-glab ci run --variables-file /tmp/variables.json
-
-# Run pipeline with inline variables
+# Run pipeline with inline variables (avoid --variables-file with /tmp paths)
 glab ci run -V KEY1=value1 -V KEY2=value2
 
 # Retry failed pipeline

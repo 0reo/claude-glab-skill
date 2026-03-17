@@ -17,6 +17,79 @@ Invoke when the user needs to:
 - Clone or manage repositories
 - Perform any GitLab operation from the command line
 
+## Nah Guard Safety
+
+Claude Code runs a security hook that blocks certain shell patterns. Follow these rules for every glab command you construct directly in the Bash tool.
+
+**Blocked — never use in direct Bash calls:**
+
+| Pattern | Why blocked |
+|---------|-------------|
+| `VAR=$(glab ...)` | Command substitution |
+| `` VAR=`glab ...` `` | Backtick substitution |
+| `bash -c "glab ... \| python3 ..."` | bash -c wrapper |
+| `curl ... \| python3 -c "..."` | Network input to interpreter |
+
+**Safe — preferred patterns:**
+
+```bash
+# Read output directly — no parsing needed for most checks
+glab api "projects/0reo%2Farenaams/merge_requests/104/pipelines?per_page=1"
+
+# Sequential commands with && — no substitution
+glab mr update 104 --ready && glab api --method POST "projects/0reo%2Farenaams/merge_requests/104/pipelines"
+
+# Multi-line MR description — ANSI-C quoting ($'...' not $(...))
+glab mr create --description $'Summary line.\n\nCloses #253'
+
+# Bulk/repeating operations — call a reusable script (stable path = one-time approval)
+bash .claude/scripts/gl-merge-ready-mrs.sh
+bash .claude/scripts/gl-merge-ready-mrs.sh --dry-run
+```
+
+**Core rule — use the REST API endpoint that takes the ID directly:**
+
+Instead of extracting a value from one command to pass to another (which requires `$()`), find the API endpoint that accepts the resource ID you already know:
+
+```bash
+# WRONG — needs $() to extract branch name
+glab ci run --branch $(glab mr view 104 --output json | python3 -c "...'source_branch'")
+
+# CORRECT — POST directly to the MR pipelines endpoint, no branch name needed
+glab api --method POST "projects/0reo%2Farenaams/merge_requests/104/pipelines"
+```
+
+## Arena AMS Project Reference
+
+Project: `0reo/arenaams` | Project ID: `313674` | URL-encoded: `0reo%2Farenaams`
+
+```bash
+# --- MRs ---
+glab api "projects/0reo%2Farenaams/merge_requests?state=opened&per_page=50"
+glab api "projects/0reo%2Farenaams/merge_requests/104"
+glab api "projects/0reo%2Farenaams/merge_requests/104/pipelines?per_page=1"
+glab api --method POST "projects/0reo%2Farenaams/merge_requests/104/pipelines"
+glab mr update 104 --repo 0reo/arenaams --ready
+glab mr merge 104 --repo 0reo/arenaams --squash=false --remove-source-branch
+
+# --- Issues ---
+glab api "projects/0reo%2Farenaams/issues?state=opened&per_page=100"
+glab api "projects/0reo%2Farenaams/issues?state=opened&milestone=None&per_page=100"
+glab api --method PUT "projects/0reo%2Farenaams/issues/253" --field milestone_id=15
+glab api --method PUT "projects/0reo%2Farenaams/issues/253" --field state_event=close
+
+# --- Issue links (RELATED only — BLOCKS/BLOCKED_BY requires paid tier) ---
+glab api --method POST projects/313674/issues/253/links --field target_project_id=313674 --field target_issue_iid=254 --field link_type=relates_to
+
+# --- Milestones & Labels ---
+glab api "projects/0reo%2Farenaams/milestones?state=active"
+glab api "projects/0reo%2Farenaams/labels?per_page=50"
+```
+
+**Note:** `glab mr list` can silently fail with exit code 1 — prefer `glab api "projects/0reo%2Farenaams/merge_requests?..."` for reliable listing.
+
+**Note:** `glab ci run` creates a push/api pipeline that `workflow:rules` blocks for feature branches. Always use `glab api --method POST .../merge_requests/N/pipelines` to trigger MR pipelines.
+
 ## Prerequisites
 
 Verify glab installation before executing commands:

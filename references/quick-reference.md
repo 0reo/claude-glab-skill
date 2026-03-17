@@ -135,6 +135,30 @@ glab config set key value          # Set config value
 - `glab variable` - CI/CD variable management
 - `glab version` - Show version
 
+## Nah Guard Safety (Quick Reference)
+
+**Never use in direct Bash calls:** `$(glab ...)`, `` `glab ...` ``, `bash -c "..."`, `curl | python3`
+
+**Safe patterns:**
+```bash
+# Read directly — no parsing needed
+glab api "projects/PROJ/merge_requests/104/pipelines?per_page=1"
+
+# Sequential commands (no substitution)
+glab mr update 104 --ready && glab api --method POST "projects/PROJ/merge_requests/104/pipelines"
+
+# Multi-line description without temp files
+glab mr create --description $'Line one.\n\nCloses #123'
+
+# Bulk operations — call a reusable script
+bash .claude/scripts/gl-merge-ready-mrs.sh
+```
+
+**Trigger MR pipeline** (not `glab ci run` — that's blocked by workflow:rules):
+```bash
+glab api --method POST "projects/0reo%2Farenaams/merge_requests/104/pipelines"
+```
+
 ## Tips
 
 1. Use `glab <command> --help` for detailed help
@@ -143,3 +167,4 @@ glab config set key value          # Set config value
 4. Most commands have `--web` flag to open in browser
 5. Use `--output=json` for scripting
 6. Enable completion: `glab completion --shell bash`
+7. Prefer `glab api "projects/PROJ/merge_requests?..."` over `glab mr list` — more reliable
