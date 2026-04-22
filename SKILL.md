@@ -226,6 +226,53 @@ glab api --paginate "projects/:id/pipelines/123/jobs?per_page=100"
 glab api --method POST projects/:id/issues --field title="Bug" --field description="Details"
 ```
 
+
+### Attaching Files (screenshots, images) — `glab api` Gap
+
+`glab api` has no multipart encoder, so `POST /projects/:id/uploads` (the endpoint that returns `/uploads/<hash>/<name>` URLs renderable in GitLab markdown) rejects every `glab api` shape:
+
+| Attempt | Result |
+|---------|--------|
+| `glab api ".../uploads" -F "file=@img.png"` | `400` — `-F/--field` sends JSON-string values, not multipart parts |
+| `glab api ".../uploads" --input img.png` | `400` — `--input` posts raw bytes, no multipart boundary |
+| `glab api ".../uploads" --method POST -F "file=@img.png"` | `400` — same |
+
+No `glab` subcommand (`repo`, `mr`, `issue`, `snippet`) exposes `/uploads` either. Verified on glab 1.53.0.
+
+**Use the bundled `scripts/glab-upload-file.sh` helper** (wraps `curl -F` with project auto-detection):
+
+```bash
+export GITLAB_TOKEN=<personal-access-token>  # api scope
+
+# From inside any GitLab-origin git repo — project is auto-detected.
+bash scripts/glab-upload-file.sh shot-mobile.png shot-desktop.png
+# ![shot-mobile](/uploads/abc.../shot-mobile.png)
+# ![shot-desktop](/uploads/def.../shot-desktop.png)
+
+# Override project explicitly (no git context or cross-project upload):
+GITLAB_PROJECT=group/sub/repo bash scripts/glab-upload-file.sh diagram.png
+```
+
+Environment:
+
+| Variable | Required | Default |
+|----------|----------|---------|
+| `GITLAB_TOKEN` | yes | — |
+| `GITLAB_PROJECT` | no | auto-detected from `git remote get-url origin` (ssh and https URLs supported) |
+| `GITLAB_HOST` | no | `https://gitlab.com` |
+
+Exit codes: `0` all uploads succeeded; `1` one or more failed (errors to stderr, successful markdown lines still on stdout); `2` usage/missing token; `3` project resolution failed.
+
+**Wiring into MR descriptions:** capture screenshots, upload, pipe into a body file, then push via `glab api`:
+
+```bash
+bash scripts/glab-upload-file.sh before.png after.png > /tmp/embeds.md
+# Compose body.md referencing the embeds, then:
+glab api "projects/$PROJECT_ENC/merge_requests/$IID" --method PUT --field description=@body.md
+```
+
+Returned paths are project-relative (`/uploads/<hash>/<name>`) — they render inside the same project's MRs and issues. For cross-project embeds, prefix the host + project web path.
+
 ## Best Practices
 
 1. **Verify authentication** before executing commands: `glab auth status`
