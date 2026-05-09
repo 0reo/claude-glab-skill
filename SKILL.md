@@ -143,11 +143,96 @@ glab mr list --reviewer=@me
 glab mr checkout <mr-number>
 
 # 3. After testing, approve
-glab mr approve <mr-number>
+glab mr approve <mr-number>          # add --sha <sha> to pin to current HEAD
+glab mr revoke <mr-number>           # alias: unapprove
 
-# 4. Add review comments
+# 4. Top-level review comment
 glab mr note <mr-number> -m "Please update tests"
+
+# 5. Inspect MR + thread state
+glab mr view <mr-number> -c          # comments + activities; --system-logs for events
+glab mr view <mr-number> -F json     # machine-readable; pipe through jq
+glab mr diff <mr-number> --raw       # raw diff for piping
+
+# 6. Reviewers and assignees (incremental: + adds, - or ! removes)
+glab mr update <mr-number> --reviewer=+alice,-bob
+glab mr update <mr-number> --assignee=alice          # bare list replaces
+
+# 7. Approvers
+glab mr approvers <mr-number>        # who *can* approve
 ```
+
+**Draft toggle gotcha:** `glab mr update <id> --ready` flips the draft flag but does NOT strip the literal `Draft:` prefix from the title. Subsequent `glab mr merge` will fail unless you also `glab mr update <id> --title "<no-prefix>"` (or use `glab api ... PUT --field title=...`).
+
+**Auto-merge gotcha:** the `--when-pipeline-succeeds` flag is deprecated; use `--auto-merge` on `glab mr merge`. The deprecation prints a warning but the action still works.
+
+#### Beyond approve/note — review primitives that need `glab api`
+
+`glab mr` does not expose the line-level review surface. For real code review (inline diff comments, suggestions, threads, resolution), drop to `glab api`. All endpoints below take a project ID like `0reo%2Fopen-mic-manager` (the `/` is URL-encoded).
+
+```bash
+# List discussion threads (each thread holds 1+ notes; lines/files attached via "position")
+glab api projects/<id>/merge_requests/<iid>/discussions
+
+# Add a top-level (non-positional) thread
+glab api projects/<id>/merge_requests/<iid>/discussions \
+  --method POST --field body="please reword this paragraph"
+
+# Add a line-level diff comment (anchored to a specific line of the MR diff).
+# Requires the three SHAs that frame the diff — read them from the MR object first.
+SHAS=$(glab api projects/<id>/merge_requests/<iid> | jq -r '.diff_refs | "\(.base_sha) \(.head_sha) \(.start_sha)"')
+read BASE HEAD START <<<"$SHAS"
+glab api projects/<id>/merge_requests/<iid>/discussions \
+  --method POST \
+  --field body="this branch can drop here" \
+  --field position[base_sha]="$BASE" \
+  --field position[head_sha]="$HEAD" \
+  --field position[start_sha]="$START" \
+  --field position[position_type]=text \
+  --field position[new_path]="src/foo.ts" \
+  --field position[new_line]=42
+
+# Suggested-change block (renders the apply-button in the GitLab UI). The
+# code fence MUST be the first line of the body; multi-line suggestions use
+# ```suggestion:-0+3 to span the next 3 lines.
+glab api projects/<id>/merge_requests/<iid>/discussions \
+  --method POST \
+  --field body=@suggestion.md \
+  --field "position[base_sha]=$BASE" \
+  --field "position[head_sha]=$HEAD" \
+  --field "position[start_sha]=$START" \
+  --field position[position_type]=text \
+  --field position[new_path]=src/foo.ts \
+  --field position[new_line]=42
+# where suggestion.md starts with:
+#   ```suggestion:-0+0
+#   const fixed = value.trim()
+#   ```
+
+# Reply to an existing thread
+glab api projects/<id>/merge_requests/<iid>/discussions/<discussion_id>/notes \
+  --method POST --field body="follow-up note"
+
+# Resolve a thread
+glab api "projects/<id>/merge_requests/<iid>/discussions/<discussion_id>?resolved=true" \
+  --method PUT
+
+# What issues will close on merge — authoritative check (matches `Closes #N`,
+# `Refs #N` does not match)
+glab api projects/<id>/merge_requests/<iid>/closes_issues
+```
+
+**Description PUT gotcha:** `glab mr create --description @file` does NOT read the file — it ships the literal `@/path` string as the body. Same for `glab mr update --description @file`. The working pattern is two-step:
+
+```bash
+glab mr create --title "..." --description "placeholder"   # creates MR
+glab api projects/<id>/merge_requests/<iid> \
+  --method PUT --field description=@/path/to/desc.md       # ships file content
+```
+
+**Closing-keyword regex gotcha:** GitLab's auto-closer matches `(close[sd]?|closing|fix(es|ed|ing)?|resolv(es|ed|ing)?|implement(s|ed|ing)?) +#\d+` at word boundaries — surrounding negation does not save you. "does not close #N" still triggers. Safe non-closing references: `Refs #N`, `Related to #N`, `See also #N`. Always verify the actual list before merge with the `closes_issues` endpoint above.
+
+**For automated multi-comment review** (a whole MR worth of inline findings + replies + resolutions), prefer the `pr-review-toolkit:review-pr` skill, which wires `glab api discussions` for you. Use raw `glab api` only for ad-hoc one-off comments.
 
 ### Managing Issues
 
@@ -289,7 +374,15 @@ Returned paths are project-relative (`/uploads/<hash>/<name>`) — they render i
 - `glab mr create` - Create new MR
 - `glab mr checkout <number>` - Test MR locally
 - `glab mr approve <number>` - Approve MR
-- `glab mr merge <number>` - Merge approved MR
+- `glab mr revoke <number>` - Revoke approval (alias `unapprove`)
+- `glab mr approvers <number>` - List eligible approvers
+- `glab mr note <number> -m "..."` - Top-level review comment
+- `glab mr view <number> -c` - View MR + threads (`-F json` for jq)
+- `glab mr diff <number> --raw` - Raw diff for piping
+- `glab mr update <number> --reviewer=+alice,-bob` - Edit reviewers (incremental)
+- `glab mr merge <number> --auto-merge` - Merge when pipeline succeeds
+- `glab api projects/<id>/merge_requests/<iid>/discussions` - List/create threads (line-level review)
+- `glab api projects/<id>/merge_requests/<iid>/closes_issues` - Auto-close verifier
 
 **Issues:**
 - `glab issue list` - List all issues
