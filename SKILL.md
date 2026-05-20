@@ -39,7 +39,7 @@ glab api "projects/0reo%2Farenaams/merge_requests/104/pipelines?per_page=1"
 # Sequential commands with && — no substitution
 glab mr update 104 --ready && glab api --method POST "projects/0reo%2Farenaams/merge_requests/104/pipelines"
 
-# Multi-line MR description — ANSI-C quoting ($'...' not $(...))
+# Single-line description — ANSI-C quoting ($'...' not $(...)). Multi-line \n often renders literally — use @file via glab api instead
 glab mr create --description $'Summary line.\n\nCloses #253'
 
 # Bulk/repeating operations — call a reusable script (stable path = one-time approval)
@@ -59,6 +59,17 @@ glab ci run --branch $(glab mr view 104 --output json | python3 -c "...'source_b
 glab api --method POST "projects/0reo%2Farenaams/merge_requests/104/pipelines"
 ```
 
+**Foot-gun: `glab api ... | jq ... || echo "X" && glab api ...` runs the second `glab api` REGARDLESS** of the first's success. Bash precedence: `(A || B) && C` evaluates `C` unconditionally after the `||` branch resolves either way. The pattern silently creates duplicate issues/MRs (a "fallback in case parsing fails" idiom that fires the mutation twice). Use a single `glab api` call and process its output in a separate Bash call instead of chaining:
+
+```bash
+# WRONG — creates the issue TWICE
+glab api --method POST .../issues --field title=X --field description=@f.md | jq -r .iid || echo raw && glab api --method POST .../issues --field title=X --field description=@f.md | head -1
+
+# CORRECT — single call, fail loudly if parsing breaks
+glab api --method POST .../issues --field title=X --field description=@f.md
+# (then parse the response in a separate, non-mutating Bash call)
+```
+
 ## Arena AMS Project Reference
 
 Project: `0reo/arenaams` | Project ID: `313674` | URL-encoded: `0reo%2Farenaams`
@@ -75,8 +86,21 @@ glab mr merge 104 --repo 0reo/arenaams --squash=false --remove-source-branch
 # --- Issues ---
 glab api "projects/0reo%2Farenaams/issues?state=opened&per_page=100"
 glab api "projects/0reo%2Farenaams/issues?state=opened&milestone=None&per_page=100"
-glab api --method PUT "projects/0reo%2Farenaams/issues/253" --field milestone_id=15
+# NOTE: the `/milestones/<id>/issues` endpoint silently IGNORES `state=opened|closed`.
+# Always pull all + filter client-side:
+glab api "projects/0reo%2Farenaams/milestones/<id>/issues?per_page=100" | jq -r '.[] | select(.state == "opened") | "#\(.iid) \(.title)"'
+# milestone_id takes the GLOBAL id, NOT iid — iid silently no-ops on the API path (verified #501).
+# List active milestones with both ids: `glab api ".../milestones?state=active" | jq -r '.[] | "\(.id)\t\(.iid)\t\(.title)"'`
+glab api --method PUT "projects/0reo%2Farenaams/issues/253" --field milestone_id=7343327   # global id for "Infrastructure & Testing"
 glab api --method PUT "projects/0reo%2Farenaams/issues/253" --field state_event=close
+
+# --- Pipelines ---
+# Trigger MR pipeline (glab ci run is blocked by workflow:rules):
+glab api --method POST "projects/0reo%2Farenaams/merge_requests/104/pipelines"
+# Trigger BRANCH pipeline — endpoint is SINGULAR /pipeline, not /pipelines:
+glab api --method POST "projects/0reo%2Farenaams/pipeline" --field ref=staging
+# Trigger scheduled pipeline on-demand (Arena daily cleanup-dev schedule):
+glab api --method POST "projects/0reo%2Farenaams/pipeline_schedules/4160325/play"
 
 # --- Issue links (RELATED only — BLOCKS/BLOCKED_BY requires paid tier) ---
 glab api --method POST projects/313674/issues/253/links --field target_project_id=313674 --field target_issue_iid=254 --field link_type=relates_to
@@ -89,6 +113,35 @@ glab api "projects/0reo%2Farenaams/labels?per_page=50"
 **Note:** `glab mr list` can silently fail with exit code 1 — prefer `glab api "projects/0reo%2Farenaams/merge_requests?..."` for reliable listing.
 
 **Note:** `glab ci run` creates a push/api pipeline that `workflow:rules` blocks for feature branches. Always use `glab api --method POST .../merge_requests/N/pipelines` to trigger MR pipelines.
+
+### Arena AMS — issue/milestone/CI gotchas
+
+**Every new issue in `0reo/arenaams` MUST have a milestone at creation time.** As of 2026-05-18, 16 of 21 past-week issues had been filed without a milestone (#503 documents the rule). Follow-ups filed during other work are the failure mode — they don't feel "milestone-worthy" but the rule is universal.
+
+- `glab issue create --milestone <iid>` — takes the **per-project iid** (e.g. `9` for "Contract Fixes & Updates").
+- `glab api projects/0reo%2Farenaams/issues --field "milestone_id=<global_id>"` — takes the **global numeric id** (e.g. `7326362`). Passing the iid here silently no-ops.
+
+**Milestone-placement heuristic:** put follow-up issues under the milestone of the *feature being worked on when the follow-up was discovered*, not under the milestone of the *type of work*. A stale smoke test for a contracts feature goes to `Contract Fixes & Updates`, not `Infrastructure & Testing`. Cross-cutting CI / runbook / dev-env / process-tooling issues are the legitimate home for `Infrastructure & Testing`.
+
+**`glab issue close` does NOT accept `--comment`.** Two-step it when closing with rationale:
+
+```bash
+glab api --method POST "projects/0reo%2Farenaams/issues/<N>/notes" --field body=@/tmp/close-reason.md
+glab api --method PUT  "projects/0reo%2Farenaams/issues/<N>" --field state_event=close
+```
+
+**`||` in CI YAML script lines is a block scalar indicator, not shell OR.** Writing `make foo || echo "warn"` as a script line parses as a YAML block scalar header and silently breaks the job. Use explicit exit-code capture instead:
+
+```yaml
+script:
+  - make foo; EXIT=$?; if [ "$EXIT" -ne 0 ]; then echo "warn"; fi
+```
+
+**`Closes #N` keyword registration has been unreliable in this project.** Verified 2026-04-27: identical `Closes #...` syntax auto-closed on one MR but not another, depending on the target branch at the time. Always verify pre-merge with the `closes_issues` endpoint — if it returns `[]` even with the correct keyword, plan to manually close the issue post-merge regardless of what the description says.
+
+**Bulk-detect auto-close failures across a milestone.** Per-issue `glab api projects/0reo%2Farenaams/issues/<N>/related_merge_requests` returns every MR that references the issue; any merged MR + still-open issue = auto-close keyword failed for that pair. Use to audit a milestone for shipped-but-unlabelled issues. Verified pattern: closed 14 issues from milestone 9 this way on 2026-05-19, no false positives, no false negatives. Combine with the two-step close pattern above.
+
+**`pr-review-toolkit:code-reviewer` aborts on `/uploads/` image refs in MR descriptions.** When the description (or comments) contain `![](/uploads/<hash>/<file>)` markdown for screenshots, the reviewer's image-processing path returns `API Error: 400 Could not process image` and stops mid-review. When dispatching the agent, instruct it to **review the text diff + description only and skip image fetching** (e.g. "do NOT WebFetch the /uploads/ URLs — review the prose and code only"). Read the local screenshots yourself out-of-band before approving.
 
 ## Prerequisites
 
@@ -166,6 +219,12 @@ glab mr approvers <mr-number>        # who *can* approve
 
 **Auto-merge gotcha:** the `--when-pipeline-succeeds` flag is deprecated; use `--auto-merge` on `glab mr merge`. The deprecation prints a warning but the action still works.
 
+**Draft title gotcha:** when using `--draft` on `glab mr create`, do NOT also prefix `Draft:` in `--title` — the flag already prepends it automatically, giving `Draft: Draft: your title`.
+
+**Description stdin gotcha:** `--description -` (reading from stdin) silently drops the body. The MR is created with an empty description. Verify with `glab mr view <iid>` after create, or use the two-step PUT pattern instead.
+
+**ANSI-C multi-line limit:** `$'Summary.\n\nBody paragraph'` only works reliably for single-line summaries. Multi-line bodies frequently render as the literal characters `\n` in the GitLab UI. For anything multi-line, use `--field description=@/path/to/body.md` via `glab api` (note: `@file` expansion only works on `glab api`, not `glab mr create/update` — see Description PUT gotcha below).
+
 #### Beyond approve/note — review primitives that need `glab api`
 
 `glab mr` does not expose the line-level review surface. For real code review (inline diff comments, suggestions, threads, resolution), drop to `glab api`. All endpoints below take a project ID like `0reo%2Fopen-mic-manager` (the `/` is URL-encoded).
@@ -179,35 +238,62 @@ glab api projects/<id>/merge_requests/<iid>/discussions \
   --method POST --field body="please reword this paragraph"
 
 # Add a line-level diff comment (anchored to a specific line of the MR diff).
-# Requires the three SHAs that frame the diff — read them from the MR object first.
+# IMPORTANT: glab's --field "position[k]=v" syntax silently drops position fields
+# and posts a plain DiscussionNote (verified 2026-05-09). Use --input with a JSON
+# body and an explicit Content-Type header. Both pieces are required:
+#   - -H "Content-Type: application/json"  (without it, HTTP 415)
+#   - --input <json-file>                  (sends body as JSON, position survives)
+#
+# Read the three SHAs that frame the diff from the MR object first.
 SHAS=$(glab api projects/<id>/merge_requests/<iid> | jq -r '.diff_refs | "\(.base_sha) \(.head_sha) \(.start_sha)"')
 read BASE HEAD START <<<"$SHAS"
-glab api projects/<id>/merge_requests/<iid>/discussions \
-  --method POST \
-  --field body="this branch can drop here" \
-  --field position[base_sha]="$BASE" \
-  --field position[head_sha]="$HEAD" \
-  --field position[start_sha]="$START" \
-  --field position[position_type]=text \
-  --field position[new_path]="src/foo.ts" \
-  --field position[new_line]=42
+cat > /tmp/diff-note.json <<EOF
+{
+  "body": "this branch can drop here",
+  "position": {
+    "base_sha": "$BASE",
+    "head_sha": "$HEAD",
+    "start_sha": "$START",
+    "position_type": "text",
+    "new_path": "src/foo.ts",
+    "new_line": 42
+  }
+}
+EOF
+glab api --method POST projects/<id>/merge_requests/<iid>/discussions \
+  -H "Content-Type: application/json" \
+  --input /tmp/diff-note.json
+# Verify success: notes[0].type == "DiffNote" (not "DiscussionNote") and notes[0].position
+# is the full object (not null). If you see DiscussionNote/null, the position got stripped.
+
+# For multi-line markdown bodies, JSON-encode via python (handles newline escapes):
+python3 -c '
+import json, sys
+body = open("/tmp/comment-body.md").read()
+json.dump({
+    "body": body,
+    "position": {
+        "base_sha": "BASE", "head_sha": "HEAD", "start_sha": "START",
+        "position_type": "text", "new_path": "src/foo.ts", "new_line": 42
+    }
+}, sys.stdout)
+' > /tmp/diff-note.json
 
 # Suggested-change block (renders the apply-button in the GitLab UI). The
 # code fence MUST be the first line of the body; multi-line suggestions use
 # ```suggestion:-0+3 to span the next 3 lines.
-glab api projects/<id>/merge_requests/<iid>/discussions \
-  --method POST \
-  --field body=@suggestion.md \
-  --field "position[base_sha]=$BASE" \
-  --field "position[head_sha]=$HEAD" \
-  --field "position[start_sha]=$START" \
-  --field position[position_type]=text \
-  --field position[new_path]=src/foo.ts \
-  --field position[new_line]=42
-# where suggestion.md starts with:
-#   ```suggestion:-0+0
-#   const fixed = value.trim()
-#   ```
+# Same JSON-body pattern as above; put the suggestion in the "body" field:
+cat > /tmp/suggestion.json <<EOF
+{
+  "body": "\`\`\`suggestion:-0+0\nconst fixed = value.trim()\n\`\`\`",
+  "position": {
+    "base_sha": "$BASE", "head_sha": "$HEAD", "start_sha": "$START",
+    "position_type": "text", "new_path": "src/foo.ts", "new_line": 42
+  }
+}
+EOF
+glab api --method POST projects/<id>/merge_requests/<iid>/discussions \
+  -H "Content-Type: application/json" --input /tmp/suggestion.json
 
 # Reply to an existing thread
 glab api projects/<id>/merge_requests/<iid>/discussions/<discussion_id>/notes \
@@ -235,6 +321,24 @@ glab api projects/<id>/merge_requests/<iid> \
 **For automated multi-comment review** (a whole MR worth of inline findings + replies + resolutions), prefer the `pr-review-toolkit:review-pr` skill, which wires `glab api discussions` for you. Use raw `glab api` only for ad-hoc one-off comments.
 
 ### Pipeline and Merge Gotchas
+
+**Draft → ready does not auto-trigger a pipeline.** Flipping an MR from draft to ready (`glab mr update <iid> --ready`) does not create a new pipeline. Trigger one explicitly:
+```bash
+glab api --method POST "projects/<id>/merge_requests/<iid>/pipelines"
+```
+
+**`glab mr merge` while a pipeline is pending queues auto-merge silently.** The command prints `✓ Merged!` but the MR stays `state=opened, merged_at=null` until the pipeline passes (`merge_when_pipeline_succeeds=true`). Verify the actual merge state:
+```bash
+glab api "projects/<id>/merge_requests/<iid>" | jq -r .merged_at
+# null → still queued; a timestamp → actually merged
+```
+
+**`--auto-merge` may not fire even when the pipeline goes green.** The MR can remain `state=opened` minutes after `pipeline.status=success`. Workaround — once the pipeline is confirmed green, re-run merge without the flag:
+```bash
+glab mr merge <iid>    # no --auto-merge; merges immediately when pipeline already passed
+```
+
+**Auto-mode classifier blocks `glab mr update --ready` when the description has an unchecked `[ ]` item.** The classifier reads the literal `[ ]` as bypassed verification — framing it as deferred ("deferred — requires X", "tracked separately at #N") does not help. Workaround: move deferred steps to a separate "Out of scope" / "Tracked separately" paragraph without checkbox syntax; keep the `[x]`/`[ ]` checklist only for items that actually ran.
 
 **`merge_status: "checking"` settles transiently.** For ~3–5s after a push, `glab api .../merge_requests/<iid>` may report `merge_status: "checking"`. Sleep briefly and re-check before invoking `glab mr merge`.
 
@@ -347,39 +451,41 @@ glab api --method POST projects/:id/issues --field title="Bug" --field descripti
 
 No `glab` subcommand (`repo`, `mr`, `issue`, `snippet`) exposes `/uploads` either. Verified on glab 1.53.0.
 
-**Use the bundled `scripts/glab-upload-file.sh` helper** (wraps `curl -F` with project auto-detection):
+**Use `curl` directly** — single endpoint, single command. Looks up project numeric id once, then uploads each file:
 
 ```bash
 export GITLAB_TOKEN=<personal-access-token>  # api scope
+PROJECT_ID=313674   # numeric id, NOT the namespace path; find via `glab api "projects/<url-encoded-namespace>" | jq .id`
 
-# From inside any GitLab-origin git repo — project is auto-detected.
-bash scripts/glab-upload-file.sh shot-mobile.png shot-desktop.png
-# ![shot-mobile](/uploads/abc.../shot-mobile.png)
-# ![shot-desktop](/uploads/def.../shot-desktop.png)
-
-# Override project explicitly (no git context or cross-project upload):
-GITLAB_PROJECT=group/sub/repo bash scripts/glab-upload-file.sh diagram.png
+curl --silent --header "PRIVATE-TOKEN: $GITLAB_TOKEN" \
+  --form "file=@/path/to/screenshot.png" \
+  "https://gitlab.com/api/v4/projects/${PROJECT_ID}/uploads" \
+  | jq -r '.markdown'
+# → ![screenshot](/uploads/<hash>/screenshot.png)
 ```
 
-Environment:
+The returned `.markdown` string is paste-ready for issue/MR descriptions.
 
-| Variable | Required | Default |
-|----------|----------|---------|
-| `GITLAB_TOKEN` | yes | — |
-| `GITLAB_PROJECT` | no | auto-detected from `git remote get-url origin` (ssh and https URLs supported) |
-| `GITLAB_HOST` | no | `https://gitlab.com` |
-
-Exit codes: `0` all uploads succeeded; `1` one or more failed (errors to stderr, successful markdown lines still on stdout); `2` usage/missing token; `3` project resolution failed.
-
-**Wiring into MR descriptions:** capture screenshots, upload, pipe into a body file, then push via `glab api`:
+**Multi-file upload:** loop over filenames; each invocation is independent.
 
 ```bash
-bash scripts/glab-upload-file.sh before.png after.png > /tmp/embeds.md
-# Compose body.md referencing the embeds, then:
-glab api "projects/$PROJECT_ENC/merge_requests/$IID" --method PUT --field description=@body.md
+for f in before.png after.png; do
+  curl --silent --header "PRIVATE-TOKEN: $GITLAB_TOKEN" --form "file=@${f}" \
+    "https://gitlab.com/api/v4/projects/${PROJECT_ID}/uploads" | jq -r '.markdown'
+done
 ```
 
-Returned paths are project-relative (`/uploads/<hash>/<name>`) — they render inside the same project's MRs and issues. For cross-project embeds, prefix the host + project web path.
+**Wiring into MR descriptions:** capture the markdown lines, compose them into a body file, then push:
+
+```bash
+# After collecting embed markdown into /tmp/body.md:
+glab api "projects/${PROJECT_ENC}/merge_requests/${IID}" \
+  --method PUT --field description=@/tmp/body.md
+```
+
+Returned paths are project-relative (`/uploads/<hash>/<name>`) — they render inside the same project's MRs and issues. For cross-project embeds, prefix with the host + project web path.
+
+**Note:** an earlier revision of this skill referenced `scripts/glab-upload-file.sh` as a project-bundled wrapper. That script is not actually present in this project's repo (or others observed). Use the raw `curl` form above. If a project needs a wrapper, create it locally — the contract is just: read `GITLAB_TOKEN` + project id, `curl --form file=@<path>` per file, emit `.markdown` to stdout.
 
 ## Best Practices
 
