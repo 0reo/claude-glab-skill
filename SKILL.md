@@ -234,6 +234,29 @@ glab api projects/<id>/merge_requests/<iid> \
 
 **For automated multi-comment review** (a whole MR worth of inline findings + replies + resolutions), prefer the `pr-review-toolkit:review-pr` skill, which wires `glab api discussions` for you. Use raw `glab api` only for ad-hoc one-off comments.
 
+### Pipeline and Merge Gotchas
+
+**`merge_status: "checking"` settles transiently.** For ~3–5s after a push, `glab api .../merge_requests/<iid>` may report `merge_status: "checking"`. Sleep briefly and re-check before invoking `glab mr merge`.
+
+**`glab mr merge` returns 405.** Fall back to the API:
+```bash
+glab api "projects/<ns>%2F<repo>/merge_requests/<iid>/merge" --method PUT \
+  --field squash=true --field should_remove_source_branch=true
+```
+
+**Flag is `--remove-source-branch`, not `--delete-source-branch`** for `glab mr merge`. The "delete" wording is muscle memory from other tools.
+
+**`glab mr list` has no `--state` flag.** Use `--draft`, `--closed`, `--merged`, or `--all` directly.
+
+**Don't escape `!N` MR / issue references in markdown body content.** `\!135` renders literally in GitLab UI, not as a link. The escape only belongs at the shell-input layer; once the body is in a file or single-quoted string, write `!N` literally. Detect with `grep -c '\\!' /path/to/desc.md`. Strip with `sed -i 's/\\!/!/g'` — run twice when the body came back through `glab api ... | jq -r '.description'` (JSON double-escaping).
+
+**`glab mr create` from a different CWD than the worktree.** glab auto-detects source branch from CWD's git state. If the branch lives in a worktree but you invoke from a directory where HEAD is master, glab errors `You must be on a different branch other than "master"`. Pass `--source-branch <branch-name>` to override auto-detection. Common in orchestrator flows where the commit was prepared in a worktree but `glab` runs from the main session CWD.
+
+**Unpublished review comments (draft notes) are invisible to `/notes` and `/discussions`.** Use the dedicated endpoint to find them:
+```bash
+glab api "projects/<ns>%2F<repo>/merge_requests/<iid>/draft_notes"
+```
+
 ### Managing Issues
 
 ```bash
