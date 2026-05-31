@@ -17,45 +17,27 @@ Invoke when the user needs to:
 - Clone or manage repositories
 - Perform any GitLab operation from the command line
 
-## Nah Guard Safety
+**Prefer `glab` over the `gitlab-mcp` MCP server for all GitLab work.** The `gitlab-mcp` SSE server has been unreliable (tools failing to load across sessions; as a stdio server in containers, `npx` cold-start hangs blocking init for up to 30 min — nanoclaw #106). `glab` is simpler and needs no MCP server. In container agents, `glab` ships in the image with `GITLAB_TOKEN` injected via env var.
 
-Claude Code runs a security hook that blocks certain shell patterns. Follow these rules for every glab command you construct directly in the Bash tool.
+## Command hygiene & the Bash guard
 
-**Blocked — never use in direct Bash calls:**
+Claude Code runs a `bash-lint.py` PreToolUse hook. Unlike the **retired "nah" guard**, it does **not** block command substitution (`$(...)`), backticks, or `bash -c` — those are fine to use freely. It blocks only two narrow classes relevant to glab work:
 
-| Pattern | Why blocked |
-|---------|-------------|
-| `VAR=$(glab ...)` | Command substitution |
-| `` VAR=`glab ...` `` | Backtick substitution |
-| `bash -c "glab ... \| python3 ..."` | bash -c wrapper |
-| `curl ... \| python3 -c "..."` | Network input to interpreter |
-
-**Safe — preferred patterns:**
+**1. Piping command output into `python3 -c` / `node -e` to parse JSON.** Use `jq` instead (it's classified as a filesystem read, so it won't trigger a permission prompt):
 
 ```bash
-# Read output directly — no parsing needed for most checks
-glab api "projects/0reo%2Farenaams/merge_requests/104/pipelines?per_page=1"
-
-# Sequential commands with && — no substitution
-glab mr update 104 --ready && glab api --method POST "projects/0reo%2Farenaams/merge_requests/104/pipelines"
-
-# Single-line description — ANSI-C quoting ($'...' not $(...)). Multi-line \n often renders literally — use @file via glab api instead
-glab mr create --description $'Summary line.\n\nCloses #253'
-
-# Bulk/repeating operations — call a reusable script (stable path = one-time approval)
-bash .claude/scripts/gl-merge-ready-mrs.sh
-bash .claude/scripts/gl-merge-ready-mrs.sh --dry-run
+# Blocked:  glab api '...' | python3 -c 'import sys,json; ...'
+# Use:      glab api '...' | jq '.[] | .title'
 ```
 
-**Core rule — use the REST API endpoint that takes the ID directly:**
+Note this is specifically about *piping output into an interpreter to parse*. Building a JSON *request body* with `python3` reading from a file (as in the diff-comment recipe below) is fine.
 
-Instead of extracting a value from one command to pass to another (which requires `$()`), find the API endpoint that accepts the resource ID you already know:
+**2. Leaking secrets into the transcript.** The hook blocks `cat`/`head` of `.env`/`.envrc` files, bare `env`/`printenv` dumps, and reads of credential files (`~/.aws/credentials`, `~/.netrc`, SSH private keys, etc.). glab work touches `GITLAB_TOKEN`, so let glab/`curl` read it from the environment itself rather than surfacing it — and as a matter of habit (not hook-enforced) don't `echo "$GITLAB_TOKEN"` into the transcript either.
+
+**Clean pattern — POST to the REST endpoint that takes the ID directly.** Often removes the need to extract one value just to feed it into the next command:
 
 ```bash
-# WRONG — needs $() to extract branch name
-glab ci run --branch $(glab mr view 104 --output json | python3 -c "...'source_branch'")
-
-# CORRECT — POST directly to the MR pipelines endpoint, no branch name needed
+# Instead of extracting a branch name to pass along, POST straight to the MR pipelines endpoint:
 glab api --method POST "projects/0reo%2Farenaams/merge_requests/104/pipelines"
 ```
 
@@ -230,7 +212,7 @@ glab mr approvers <mr-number>        # who *can* approve
 
 **Description stdin gotcha:** `--description -` (reading from stdin) silently drops the body. The MR is created with an empty description. Verify with `glab mr view <iid>` after create, or use the two-step PUT pattern instead.
 
-**ANSI-C multi-line limit:** `$'Summary.\n\nBody paragraph'` only works reliably for single-line summaries. Multi-line bodies frequently render as the literal characters `\n` in the GitLab UI. For anything multi-line, use `--field description=@/path/to/body.md` via `glab api` (note: `@file` expansion only works on `glab api`, not `glab mr create/update` — see Description PUT gotcha below).
+**Newline handling — `\n` escape vs real newline:** the `\n` *escape sequence* (as in `$'Summary.\n\nBody'`) only renders reliably for a single-line summary; multi-line `\n` frequently shows up as the literal characters `\n` in the GitLab UI. A *real* newline inside a single-quoted `'...'` string IS preserved as-is, so short multi-line bodies can be written inline with actual line breaks. **For anything large, or containing code fences/backticks, prefer `--field description=@/path/to/body.md` via `glab api`** — it submits raw bytes and is the robust default, avoiding both the `\n`-literal *and* the URL-encoding failure mode below (`@file` expansion only works on `glab api`, not `glab mr create/update` — see Description PUT gotcha below). Also avoid `\!N` history-expansion escapes in bodies — they survive as the literal two chars `\!` (see the `!N` note under Pipeline and Merge Gotchas).
 
 #### Beyond approve/note — review primitives that need `glab api`
 
@@ -324,6 +306,8 @@ glab mr create --title "..." --description "placeholder"   # creates MR
 glab api projects/<id>/merge_requests/<iid> \
   --method PUT --field description=@/path/to/desc.md       # ships file content
 ```
+
+**URL-encoded description variant.** A second failure mode of the description-write path: content posted via some glab paths is stored **URL-encoded** server-side, so the GitLab page renders literal `%60%60%60` instead of code fences, `%0A` instead of newlines, `%24` for `$`, etc. (verified 2026-05-12 on arenaams #401). Fix: read it back with `glab api .../issues/<iid> | jq -r .description`, URL-decode (`python3 -c 'import sys,urllib.parse; print(urllib.parse.unquote(sys.stdin.read()))'`), write the decoded markdown to a temp file with the Write tool (not a bash heredoc, which can re-encode), then PUT it via `--field description=@file`. Prevention is the same as above: create/update through `--field description=@file`, which submits raw bytes.
 
 **Closing-keyword regex gotcha:** GitLab's auto-closer matches `(close[sd]?|closing|fix(es|ed|ing)?|resolv(es|ed|ing)?|implement(s|ed|ing)?) +#\d+` at word boundaries — surrounding negation does not save you. "does not close #N" still triggers. Safe non-closing references: `Refs #N`, `Related to #N`, `See also #N`. Always verify the actual list before merge with the `closes_issues` endpoint above.
 

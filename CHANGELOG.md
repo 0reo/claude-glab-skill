@@ -5,6 +5,25 @@ All notable changes to the glab skill for Claude Code will be documented in this
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- "Prefer `glab` over the `gitlab-mcp` MCP server" guidance in "When to Use This Skill" (reliability rationale: SSE load failures, container `npx` cold-start hangs).
+- "URL-encoded description variant" gotcha: descriptions stored URL-encoded server-side (`%60`, `%0A`, …) and the read → decode → PUT-via-`@file` fix.
+
+### Changed
+- Reworked the multi-line description guidance to distinguish the `\n` *escape sequence* (renders literally) from *real* newlines inside single-quoted strings (preserved), while keeping `--field description=@file` via `glab api` as the robust default for large/complex bodies. Folded in the `\!N` history-escape pitfall cross-reference.
+- Replaced the obsolete "Nah Guard Safety" section with "Command hygiene & the Bash guard", reflecting the current `bash-lint.py` hook (the retired `nah` guard no longer blocks `$(...)` / backticks / `bash -c`). Kept the still-enforced JSON-pipe→`jq` rule, the POST-to-ID clean pattern, and the `||…&&` double-mutation foot-gun; added `GITLAB_TOKEN` secret-leak hygiene.
+
+### Planned
+- Additional examples for advanced workflows
+- More coverage of `glab duo` AI features
+- Enterprise GitLab feature documentation
+- Integration patterns with CI/CD tools
+- Scripts for common operations
+
+(Consolidated from scattered per-project `feedback_glab_*` memory files so the skill is the single source of truth for glab gotchas.)
+
 ## [1.0.0] - 2025-11-05
 
 ### Added
@@ -79,15 +98,6 @@ cd ~/.claude/skills/glab && git pull
 # or
 rm -rf ~/.claude/skills/glab && git clone <repo> ~/.claude/skills/glab
 ```
-
-## [Unreleased]
-
-### Planned
-- Additional examples for advanced workflows
-- More coverage of `glab duo` AI features
-- Enterprise GitLab feature documentation
-- Integration patterns with CI/CD tools
-- Scripts for common operations
 
 ## Notes
 
