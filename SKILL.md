@@ -199,8 +199,15 @@ glab mr checkout <mr-number>
 glab mr approve <mr-number>          # add --sha <sha> to pin to current HEAD
 glab mr revoke <mr-number>           # alias: unapprove
 
-# 4. Top-level review comment
-glab mr note <mr-number> -m "Please update tests"
+# 4. Top-level review verdict — USE DISCUSSIONS, NOT NOTES
+#    `glab mr note` posts a non-resolvable comment. For *code review*
+#    (verdict, requested changes, FYI on a specific concern), POST to
+#    /discussions instead so the author gets a resolvable thread.
+#    See "Beyond approve/note" below for the full flow.
+#
+#    Use `glab mr note` only for non-review chatter (FYI pings, status
+#    updates, bot output) — not for review verdicts.
+glab mr note <mr-number> -m "FYI: pipeline restarted"
 
 # 5. Inspect MR + thread state
 glab mr view <mr-number> -c          # comments + activities; --system-logs for events
@@ -228,6 +235,8 @@ glab mr approvers <mr-number>        # who *can* approve
 #### Beyond approve/note — review primitives that need `glab api`
 
 `glab mr` does not expose the line-level review surface. For real code review (inline diff comments, suggestions, threads, resolution), drop to `glab api`. All endpoints below take a project ID like `0reo%2Fopen-mic-manager` (the `/` is URL-encoded).
+
+**Policy:** any review verdict — PASS / FLAG / BLOCK / requested changes / per-line nit — goes via `/discussions`. Plain `/notes` are non-resolvable and don't participate in the MR's "Resolve thread" workflow, so a reviewer who posts via `/notes` looks like idle commentary, not a reviewer. Authors can't mark feedback resolved, can't track what's left, and merge-blocking "unresolved threads" rules don't fire. **Always use discussions for review feedback.**
 
 ```bash
 # List discussion threads (each thread holds 1+ notes; lines/files attached via "position")
@@ -372,6 +381,13 @@ glab mr create --title "Fix login" --description "Closes #<issue-number>"
 
 # List your assigned issues
 glab issue list --assignee=@me
+```
+
+**Issue-create description gotcha:** `glab issue create` has **no** `--description-file` flag, and `--description @file` ships the literal `@/path` string (same trap as `glab mr`). For a multi-line issue body, create via the API with `@file` expansion:
+
+```bash
+glab api projects/<id>/issues --method POST \
+  --field title="..." --field "labels=Bug,UI" --field description=@/path/to/body.md
 ```
 
 ### Monitoring CI/CD
