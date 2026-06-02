@@ -19,6 +19,19 @@ Invoke when the user needs to:
 
 **Prefer `glab` over the `gitlab-mcp` MCP server for all GitLab work.** The `gitlab-mcp` SSE server has been unreliable (tools failing to load across sessions; as a stdio server in containers, `npx` cold-start hangs blocking init for up to 30 min — nanoclaw #106). `glab` is simpler and needs no MCP server. In container agents, `glab` ships in the image with `GITLAB_TOKEN` injected via env var.
 
+## Project-specific reference — load it first
+
+This skill is host-global and shared across projects, so it deliberately contains **no**
+project-specific IDs, milestone numbers, label names, branch model, or policies.
+
+**Before any GitLab operation, Read `.claude/glab.md` from the project root if it exists.**
+That file (when a project provides one) holds the project's numeric/namespace IDs, milestone
+`global_id`s, scheduled-pipeline IDs, branch routing, and issue/label policies. The generic
+mechanics below apply everywhere; the project file supplies the values to plug into them.
+
+If you discover a durable project-specific `glab` gotcha or ID while working, record it in that
+project's `.claude/glab.md` (create it if absent) — not in this global skill.
+
 ## Command hygiene & the Bash guard
 
 Claude Code runs a `bash-lint.py` PreToolUse hook. Unlike the **retired "nah" guard**, it does **not** block command substitution (`$(...)`), backticks, or `bash -c` — those are fine to use freely. It blocks only two narrow classes relevant to glab work:
@@ -38,7 +51,7 @@ Note this is specifically about *piping output into an interpreter to parse*. Bu
 
 ```bash
 # Instead of extracting a branch name to pass along, POST straight to the MR pipelines endpoint:
-glab api --method POST "projects/0reo%2Farenaams/merge_requests/104/pipelines"
+glab api --method POST "projects/<ns>%2F<repo>/merge_requests/<iid>/pipelines"
 ```
 
 **Foot-gun: `glab api ... | jq ... || echo "X" && glab api ...` runs the second `glab api` REGARDLESS** of the first's success. Bash precedence: `(A || B) && C` evaluates `C` unconditionally after the `||` branch resolves either way. The pattern silently creates duplicate issues/MRs (a "fallback in case parsing fails" idiom that fires the mutation twice). Use a single `glab api` call and process its output in a separate Bash call instead of chaining:
@@ -52,64 +65,39 @@ glab api --method POST .../issues --field title=X --field description=@f.md
 # (then parse the response in a separate, non-mutating Bash call)
 ```
 
-## Arena AMS Project Reference
+## Issue / milestone / CI gotchas
 
-Project: `0reo/arenaams` | Project ID: `313674` | URL-encoded: `0reo%2Farenaams`
+Throughout, `<ns>%2F<repo>` is the URL-encoded project path (e.g. `myorg%2Fmyrepo`) and
+`<iid>` an MR/issue number. For per-project IDs, milestone numbers, scheduled-pipeline IDs,
+branch model, and project-specific policies, see the project reference file (above).
+
+**Milestone `iid` vs `global_id` — they are not interchangeable.** `glab issue create --milestone` takes the **per-project iid**. The REST API path `glab api projects/<ns>%2F<repo>/issues --field "milestone_id=<global_id>"` takes the **global numeric id** — passing the iid here silently no-ops. List both with:
 
 ```bash
-# --- MRs ---
-glab api "projects/0reo%2Farenaams/merge_requests?state=opened&per_page=50"
-glab api "projects/0reo%2Farenaams/merge_requests/104"
-glab api "projects/0reo%2Farenaams/merge_requests/104/pipelines?per_page=1"
-glab api --method POST "projects/0reo%2Farenaams/merge_requests/104/pipelines"
-glab mr update 104 --repo 0reo/arenaams --ready
-glab mr merge 104 --repo 0reo/arenaams --squash=false --remove-source-branch
-
-# --- Issues ---
-glab api "projects/0reo%2Farenaams/issues?state=opened&per_page=100"
-glab api "projects/0reo%2Farenaams/issues?state=opened&milestone=None&per_page=100"
-# NOTE: the `/milestones/<id>/issues` endpoint silently IGNORES `state=opened|closed`.
-# Always pull all + filter client-side:
-glab api "projects/0reo%2Farenaams/milestones/<id>/issues?per_page=100" | jq -r '.[] | select(.state == "opened") | "#\(.iid) \(.title)"'
-# milestone_id takes the GLOBAL id, NOT iid — iid silently no-ops on the API path (verified #501).
-# List active milestones with both ids: `glab api ".../milestones?state=active" | jq -r '.[] | "\(.id)\t\(.iid)\t\(.title)"'`
-glab api --method PUT "projects/0reo%2Farenaams/issues/253" --field milestone_id=7343327   # global id for "Infrastructure & Testing"
-glab api --method PUT "projects/0reo%2Farenaams/issues/253" --field state_event=close
-
-# --- Pipelines ---
-# Trigger MR pipeline (glab ci run is blocked by workflow:rules):
-glab api --method POST "projects/0reo%2Farenaams/merge_requests/104/pipelines"
-# Trigger BRANCH pipeline — endpoint is SINGULAR /pipeline, not /pipelines:
-glab api --method POST "projects/0reo%2Farenaams/pipeline" --field ref=staging
-# Trigger scheduled pipeline on-demand (Arena daily cleanup-dev schedule):
-glab api --method POST "projects/0reo%2Farenaams/pipeline_schedules/4160325/play"
-
-# --- Issue links (RELATED only — BLOCKS/BLOCKED_BY requires paid tier) ---
-glab api --method POST projects/313674/issues/253/links --field target_project_id=313674 --field target_issue_iid=254 --field link_type=relates_to
-
-# --- Milestones & Labels ---
-glab api "projects/0reo%2Farenaams/milestones?state=active"
-glab api "projects/0reo%2Farenaams/labels?per_page=50"
+glab api "projects/<ns>%2F<repo>/milestones?state=active" | jq -r '.[] | "\(.id)\t\(.iid)\t\(.title)"'
 ```
 
-**Note:** `glab mr list` can silently fail with exit code 1 — prefer `glab api "projects/0reo%2Farenaams/merge_requests?..."` for reliable listing.
+**`/milestones/<id>/issues` silently IGNORES `state=opened|closed`.** Pull all and filter client-side:
 
-**Note:** `glab ci run` creates a push/api pipeline that `workflow:rules` blocks for feature branches. Always use `glab api --method POST .../merge_requests/N/pipelines` to trigger MR pipelines.
+```bash
+glab api "projects/<ns>%2F<repo>/milestones/<id>/issues?per_page=100" | jq -r '.[] | select(.state == "opened") | "#\(.iid) \(.title)"'
+```
 
-### Arena AMS — issue/milestone/CI gotchas
+**`glab mr list` can silently fail with exit code 1** — prefer `glab api "projects/<ns>%2F<repo>/merge_requests?..."` for reliable listing.
 
-**Every new issue in `0reo/arenaams` MUST have a milestone at creation time.** As of 2026-05-18, 16 of 21 past-week issues had been filed without a milestone (#503 documents the rule). Follow-ups filed during other work are the failure mode — they don't feel "milestone-worthy" but the rule is universal.
+**`glab ci run` is blocked by `workflow:rules`.** It creates a push/api pipeline; projects that restrict pipelines to `merge_request_event` (common for feature branches) reject it. Trigger via the MR pipelines API instead:
 
-- `glab issue create --milestone <iid>` — takes the **per-project iid** (e.g. `9` for "Contract Fixes & Updates").
-- `glab api projects/0reo%2Farenaams/issues --field "milestone_id=<global_id>"` — takes the **global numeric id** (e.g. `7326362`). Passing the iid here silently no-ops.
-
-**Milestone-placement heuristic:** put follow-up issues under the milestone of the *feature being worked on when the follow-up was discovered*, not under the milestone of the *type of work*. A stale smoke test for a contracts feature goes to `Contract Fixes & Updates`, not `Infrastructure & Testing`. Cross-cutting CI / runbook / dev-env / process-tooling issues are the legitimate home for `Infrastructure & Testing`.
+```bash
+glab api --method POST "projects/<ns>%2F<repo>/merge_requests/<iid>/pipelines"
+# Branch pipeline — endpoint is SINGULAR /pipeline, not /pipelines:
+glab api --method POST "projects/<ns>%2F<repo>/pipeline" --field ref=<branch>
+```
 
 **`glab issue close` does NOT accept `--comment`.** Two-step it when closing with rationale:
 
 ```bash
-glab api --method POST "projects/0reo%2Farenaams/issues/<N>/notes" --field body=@/tmp/close-reason.md
-glab api --method PUT  "projects/0reo%2Farenaams/issues/<N>" --field state_event=close
+glab api --method POST "projects/<ns>%2F<repo>/issues/<N>/notes" --field body=@/tmp/close-reason.md
+glab api --method PUT  "projects/<ns>%2F<repo>/issues/<N>" --field state_event=close
 ```
 
 **`||` in CI YAML script lines is a block scalar indicator, not shell OR.** Writing `make foo || echo "warn"` as a script line parses as a YAML block scalar header and silently breaks the job. Use explicit exit-code capture instead:
@@ -119,9 +107,9 @@ script:
   - make foo; EXIT=$?; if [ "$EXIT" -ne 0 ]; then echo "warn"; fi
 ```
 
-**`Closes #N` keyword registration has been unreliable in this project.** Verified 2026-04-27: identical `Closes #...` syntax auto-closed on one MR but not another, depending on the target branch at the time. Always verify pre-merge with the `closes_issues` endpoint — if it returns `[]` even with the correct keyword, plan to manually close the issue post-merge regardless of what the description says.
+**`Closes #N` keyword registration can be unreliable.** Identical `Closes #...` syntax has auto-closed on one MR but not another, depending on the target branch at the time. Always verify pre-merge with the `closes_issues` endpoint — if it returns `[]` even with the correct keyword, plan to manually close the issue post-merge regardless of what the description says.
 
-**Bulk-detect auto-close failures across a milestone.** Per-issue `glab api projects/0reo%2Farenaams/issues/<N>/related_merge_requests` returns every MR that references the issue; any merged MR + still-open issue = auto-close keyword failed for that pair. Use to audit a milestone for shipped-but-unlabelled issues. Verified pattern: closed 14 issues from milestone 9 this way on 2026-05-19, no false positives, no false negatives. Combine with the two-step close pattern above.
+**Bulk-detect auto-close failures across a milestone.** Per-issue `glab api projects/<ns>%2F<repo>/issues/<N>/related_merge_requests` returns every MR that references the issue; any merged MR + still-open issue = auto-close keyword failed for that pair. Use to audit a milestone for shipped-but-unlabelled issues. Combine with the two-step close pattern above.
 
 **`pr-review-toolkit:code-reviewer` aborts on `/uploads/` image refs in MR descriptions.** When the description (or comments) contain `![](/uploads/<hash>/<file>)` markdown for screenshots, the reviewer's image-processing path returns `API Error: 400 Could not process image` and stops mid-review. When dispatching the agent, instruct it to **review the text diff + description only and skip image fetching** (e.g. "do NOT WebFetch the /uploads/ URLs — review the prose and code only"). Read the local screenshots yourself out-of-band before approving.
 
@@ -216,7 +204,7 @@ glab mr approvers <mr-number>        # who *can* approve
 
 #### Beyond approve/note — review primitives that need `glab api`
 
-`glab mr` does not expose the line-level review surface. For real code review (inline diff comments, suggestions, threads, resolution), drop to `glab api`. All endpoints below take a project ID like `0reo%2Fopen-mic-manager` (the `/` is URL-encoded).
+`glab mr` does not expose the line-level review surface. For real code review (inline diff comments, suggestions, threads, resolution), drop to `glab api`. All endpoints below take a project ID like `<ns>%2F<repo>` (the `/` is URL-encoded).
 
 **Policy:** any review verdict — PASS / FLAG / BLOCK / requested changes / per-line nit — goes via `/discussions`. Plain `/notes` are non-resolvable and don't participate in the MR's "Resolve thread" workflow, so a reviewer who posts via `/notes` looks like idle commentary, not a reviewer. Authors can't mark feedback resolved, can't track what's left, and merge-blocking "unresolved threads" rules don't fire. **Always use discussions for review feedback.**
 
@@ -307,7 +295,7 @@ glab api projects/<id>/merge_requests/<iid> \
   --method PUT --field description=@/path/to/desc.md       # ships file content
 ```
 
-**URL-encoded description variant.** A second failure mode of the description-write path: content posted via some glab paths is stored **URL-encoded** server-side, so the GitLab page renders literal `%60%60%60` instead of code fences, `%0A` instead of newlines, `%24` for `$`, etc. (verified 2026-05-12 on arenaams #401). Fix: read it back with `glab api .../issues/<iid> | jq -r .description`, URL-decode (`python3 -c 'import sys,urllib.parse; print(urllib.parse.unquote(sys.stdin.read()))'`), write the decoded markdown to a temp file with the Write tool (not a bash heredoc, which can re-encode), then PUT it via `--field description=@file`. Prevention is the same as above: create/update through `--field description=@file`, which submits raw bytes.
+**URL-encoded description variant.** A second failure mode of the description-write path: content posted via some glab paths is stored **URL-encoded** server-side, so the GitLab page renders literal `%60%60%60` instead of code fences, `%0A` instead of newlines, `%24` for `$`, etc. (verified 2026-05-12). Fix: read it back with `glab api .../issues/<iid> | jq -r .description`, URL-decode (`python3 -c 'import sys,urllib.parse; print(urllib.parse.unquote(sys.stdin.read()))'`), write the decoded markdown to a temp file with the Write tool (not a bash heredoc, which can re-encode), then PUT it via `--field description=@file`. Prevention is the same as above: create/update through `--field description=@file`, which submits raw bytes.
 
 **Closing-keyword regex gotcha:** GitLab's auto-closer matches `(close[sd]?|closing|fix(es|ed|ing)?|resolv(es|ed|ing)?|implement(s|ed|ing)?) +#\d+` at word boundaries — surrounding negation does not save you. "does not close #N" still triggers. Safe non-closing references: `Refs #N`, `Related to #N`, `See also #N`. Always verify the actual list before merge with the `closes_issues` endpoint above.
 
@@ -455,7 +443,7 @@ No `glab` subcommand (`repo`, `mr`, `issue`, `snippet`) exposes `/uploads` eithe
 
 ```bash
 export GITLAB_TOKEN=<personal-access-token>  # api scope
-PROJECT_ID=313674   # numeric id, NOT the namespace path; find via `glab api "projects/<url-encoded-namespace>" | jq .id`
+PROJECT_ID=12345   # numeric id, NOT the namespace path; find via `glab api "projects/<url-encoded-namespace>" | jq .id`
 
 curl --silent --header "PRIVATE-TOKEN: $GITLAB_TOKEN" \
   --form "file=@/path/to/screenshot.png" \

@@ -156,7 +156,7 @@ bash .claude/scripts/gl-merge-ready-mrs.sh
 
 **Trigger MR pipeline** (not `glab ci run` — that's blocked by workflow:rules):
 ```bash
-glab api --method POST "projects/0reo%2Farenaams/merge_requests/104/pipelines"
+glab api --method POST "projects/<ns>%2F<repo>/merge_requests/<iid>/pipelines"
 ```
 
 ## Tips

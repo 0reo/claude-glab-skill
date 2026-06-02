@@ -8,8 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- "Project-specific reference — load it first" section: the skill is host-global and shared across projects, so it now instructs *"Before any GitLab operation, Read `.claude/glab.md` from the project root if it exists"* and tells you to record durable project-specific gotchas/IDs there rather than in this global skill.
 - "Prefer `glab` over the `gitlab-mcp` MCP server" guidance in "When to Use This Skill" (reliability rationale: SSE load failures, container `npx` cold-start hangs).
 - "URL-encoded description variant" gotcha: descriptions stored URL-encoded server-side (`%60`, `%0A`, …) and the read → decode → PUT-via-`@file` fix.
+
+### Removed
+- Extracted all project-specific operational data (the "Arena AMS Project Reference" section: project/namespace IDs, milestone `global_id`s, scheduled-pipeline IDs, the must-milestone policy, milestone-placement taxonomy) out of the core skill. The generic glab mechanics that were illustrated with that project's examples were retained as a project-agnostic "Issue / milestone / CI gotchas" section using `<ns>%2F<repo>` / `<iid>` placeholders. Stray project examples in `references/{quick-reference,commands-detailed,troubleshooting}.md` were genericized too.
 
 ### Changed
 - Reworked the multi-line description guidance to distinguish the `\n` *escape sequence* (renders literally) from *real* newlines inside single-quoted strings (preserved), while keeping `--field description=@file` via `glab api` as the robust default for large/complex bodies. Folded in the `\!N` history-escape pitfall cross-reference.

@@ -241,7 +241,7 @@ failed to create merge request: source branch already has a merge request
 **Solutions:**
 1. List existing MRs to find it:
    ```bash
-   glab api "projects/0reo%2Farenaams/merge_requests?state=opened&per_page=50"
+   glab api "projects/<ns>%2F<repo>/merge_requests?state=opened&per_page=50"
    # Or check the current branch name first, then filter manually:
    git branch --show-current
    ```

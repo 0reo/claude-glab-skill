@@ -223,7 +223,7 @@ glab ci delete <pipeline-id>
 
 > **Note:** `glab ci run` creates a push/api pipeline. If the project uses `workflow:rules` to restrict pipelines to `merge_request_event` only (which is common for feature branches), this will fail silently. Use the MR pipelines API instead:
 > ```bash
-> glab api --method POST "projects/0reo%2Farenaams/merge_requests/104/pipelines"
+> glab api --method POST "projects/<ns>%2F<repo>/merge_requests/<iid>/pipelines"
 > ```
 
 ```bash
