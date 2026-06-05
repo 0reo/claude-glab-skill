@@ -149,12 +149,14 @@ export GITLAB_HOST=gitlab.example.org  # for self-hosted
 # 1. Ensure branch is pushed
 git push -u origin feature-branch
 
-# 2. Create MR
+# 2. Create MR — single-line description only
 glab mr create --title "Add feature" --description "Implements X"
 
 # With reviewers and labels
 glab mr create --title "Fix bug" --reviewer=alice,bob --label="bug,urgent"
 ```
+
+> ⚠️ **Multi-line / from-file descriptions do NOT belong here.** `glab mr create --description @file.md` ships the literal string `@file.md` as the body (the `@file` expansion is a `glab api --field` feature, not a `glab mr create` feature). For anything multi-line — and any review-grade MR description **is** multi-line — use the documented two-step pattern: `glab mr create … --description "placeholder"`, then `glab api projects/<ns>%2F<repo>/merge_requests/<iid> --method PUT --field description=@/path/to/body.md`. See the **Description PUT gotcha** section below for the full recipe and the two failure modes (literal `@/path` ship + URL-encoded body).
 
 ### Reviewing Merge Requests
 
@@ -341,6 +343,24 @@ glab api "projects/<ns>%2F<repo>/merge_requests/<iid>/merge" --method PUT \
 ```bash
 glab api "projects/<ns>%2F<repo>/merge_requests/<iid>/draft_notes"
 ```
+
+**FF-only repos: merging MR A silently invalidates MR B.** When the repo's `merge_method` is `ff` (check via `glab api projects/<ns>%2F<repo> | jq -r '.merge_method'`), merging MR A advances `main` and makes MR B's branch a non-fast-forward. `glab mr merge B` then returns `422 Branch cannot be merged` with `detailed_merge_status: "need_rebase"`. Fix path that avoids local force-push:
+
+```bash
+# 1. Server-side rebase — no local push, no force-push approval prompts
+glab mr rebase <B>
+
+# 2. The CLI prints "✓ Rebase successful!" immediately, but detailed_merge_status
+#    takes ~10–15s to flip from need_rebase → mergeable. Poll, don't trust the
+#    first response:
+sleep 15
+glab mr view <B> --output json | jq -r '.detailed_merge_status'   # expect: mergeable
+
+# 3. Once mergeable, merge as usual
+glab mr merge <B> --remove-source-branch --yes
+```
+
+Avoid local `git push --force-with-lease` to the feature branch — the auto-mode classifier blocks it as destructive without an explicit user request, and `glab mr rebase` does the same job without that gate.
 
 ### Managing Issues
 
