@@ -28,6 +28,8 @@ project-specific IDs, milestone numbers, label names, branch model, or policies.
 That file (when a project provides one) holds the project's numeric/namespace IDs, milestone
 `global_id`s, scheduled-pipeline IDs, branch routing, and issue/label policies. The generic
 mechanics below apply everywhere; the project file supplies the values to plug into them.
+If the file is absent in a repo where you'd expect one (an owned project with established
+GitLab workflows), say so explicitly before proceeding — don't silently skip the load.
 
 If you discover a durable project-specific `glab` gotcha or ID while working, record it in that
 project's `.claude/glab.md` (create it if absent) — not in this global skill.
@@ -91,6 +93,13 @@ glab api "projects/<ns>%2F<repo>/milestones/<id>/issues?per_page=100" | jq -r '.
 glab api --method POST "projects/<ns>%2F<repo>/merge_requests/<iid>/pipelines"
 # Branch pipeline — endpoint is SINGULAR /pipeline, not /pipelines:
 glab api --method POST "projects/<ns>%2F<repo>/pipeline" --field ref=<branch>
+```
+
+**Check for an auto-created pipeline BEFORE POSTing one.** A `git push` to an MR source branch usually auto-creates an MR pipeline; POSTing right after creates a duplicate twin on the same SHA. On serialized runners (`resource_group`) the twins then compete with each other, roughly doubling wall-clock. Only POST when the push didn't create one (e.g. after un-drafting, or `workflow:rules` filtered the push):
+
+```bash
+glab api "projects/<ns>%2F<repo>/merge_requests/<iid>/pipelines" | jq -r '.[0] | "\(.id) \(.status) \(.sha[0:8])"'
+# POST only if empty or the latest pipeline's sha != your new head
 ```
 
 **`glab issue close` does NOT accept `--comment`.** Two-step it when closing with rationale:
@@ -208,7 +217,30 @@ glab mr approvers <mr-number>        # who *can* approve
 
 `glab mr` does not expose the line-level review surface. For real code review (inline diff comments, suggestions, threads, resolution), drop to `glab api`. All endpoints below take a project ID like `<ns>%2F<repo>` (the `/` is URL-encoded).
 
-**Policy:** any review verdict — PASS / FLAG / BLOCK / requested changes / per-line nit — goes via `/discussions`. Plain `/notes` are non-resolvable and don't participate in the MR's "Resolve thread" workflow, so a reviewer who posts via `/notes` looks like idle commentary, not a reviewer. Authors can't mark feedback resolved, can't track what's left, and merge-blocking "unresolved threads" rules don't fire. **Always use discussions for review feedback.**
+**Policy — a PASS is an approval; findings are discussions; never `/notes` for either:**
+
+- **Clean / PASS verdict → `glab mr approve <iid>`** (optionally with a one-line `glab mr note` summary). Do **NOT** open a resolvable `/discussions` thread for a pass — a pass has nothing to resolve, and filing it as a thread you then immediately resolve is noise that misrepresents review state.
+- **Findings (FLAG / BLOCK / requested changes / per-line nit) → resolvable `/discussions`**, one thread per distinct finding. Plain `/notes` are non-resolvable and don't participate in the MR's "Resolve thread" workflow, so a reviewer who posts findings via `/notes` looks like idle commentary, not a reviewer — authors can't mark feedback resolved, can't track what's left, and merge-blocking "unresolved threads" rules don't fire.
+
+**Each reviewer is its own review — submit them separately.** When you run more than one reviewer (e.g. the `feature-dev:code-reviewer` + `pr-review-toolkit:silent-failure-hunter` pair), each is an *independent* review: per reviewer, per MR, either **approve** (clean) or open **its own** finding threads, attributed to the reviewer that raised them. Never collapse multiple reviewers into one combined thread or summary — that throws away the independent-perspective signal that is the whole point of running non-overlapping reviewers. Two reviewers → two reviews: both clean → two approvals; mixed → the clean one approves, the other opens its finding threads. (Codified 2026-06-14 after both reviewers were merged into shared threads and a PASS was filed as a resolve-me thread instead of an approval.)
+
+**Thread structure — MANDATORY (finding-only body; resolution is a SEPARATE reply):** a discussion's first note is the *finding* and MUST contain only the finding text + sign-off. Your resolution/response goes in a **separate reply note**, and only then do you mark the thread resolved. **Never bake the resolution into the finding note, and never edit the finding note to record that you addressed it** — that corrupts the review record (the finding must read as the reviewer left it). This holds *even when the fix commit already exists* — do NOT "save an API call" by combining finding + resolution into one body. (This exact shortcut caused rework on 2026-06-14: 8 threads were posted with the resolution inside the finding body and had to be torn apart and re-done as finding-note + reply.) The 3 steps are always distinct calls:
+
+```bash
+NS=<ns>%2F<repo>; IID=<iid>
+# 1) FINDING ONLY (+ sign-off) — this is the review note
+DISC=$(glab api --method POST "projects/$NS/merge_requests/$IID/discussions" \
+  --field body=@finding.md | jq -r '.id')
+# 2) RESOLUTION/RESPONSE as a reply (separate note on the same thread)
+glab api --method POST "projects/$NS/merge_requests/$IID/discussions/$DISC/notes" \
+  --field body=@resolution.md
+# 3) Mark resolved — ONLY for addressed findings; leave deferred/wontfix threads OPEN
+glab api --method PUT "projects/$NS/merge_requests/$IID/discussions/$DISC?resolved=true"
+```
+
+- ❌ WRONG: `POST .../discussions --field body="…finding… **Resolution:** fixed in <sha>"` then resolve. The resolution lives in the finding note.
+- ✅ RIGHT: finding note = finding only → reply note = resolution → resolve.
+- To correct a thread that already has the resolution baked in: `PUT .../discussions/<disc>/notes/<note0_id>` to restore the finding-only text (`note0_id` = `.notes[0].id`), then `POST .../notes` the resolution as a reply.
 
 ```bash
 # List discussion threads (each thread holds 1+ notes; lines/files attached via "position")
@@ -284,6 +316,13 @@ glab api projects/<id>/merge_requests/<iid>/discussions/<discussion_id>/notes \
 glab api "projects/<id>/merge_requests/<iid>/discussions/<discussion_id>?resolved=true" \
   --method PUT
 
+# List unresolved threads (resolvable, not yet resolved). The full 40-char SHA
+# `id` printed here is what the resolve PUT above needs — the numeric note id
+# silently no-ops. `:id` resolves the project from the cwd git remote.
+glab api --paginate "projects/:id/merge_requests/<iid>/discussions" \
+  | jq -r '.[] | select(.notes[0].resolvable) | select(.notes[-1].resolved|not)
+           | "\(.id)  \(.notes[0].author.username): \(.notes[0].body)"'
+
 # What issues will close on merge — authoritative check (matches `Closes #N`,
 # `Refs #N` does not match)
 glab api projects/<id>/merge_requests/<iid>/closes_issues
@@ -304,6 +343,14 @@ glab api projects/<id>/merge_requests/<iid> \
 **For automated multi-comment review** (a whole MR worth of inline findings + replies + resolutions), prefer the `pr-review-toolkit:review-pr` skill, which wires `glab api discussions` for you. Use raw `glab api` only for ad-hoc one-off comments.
 
 ### Pipeline and Merge Gotchas
+
+**Watching a CI run: key the watcher on the JOB, not the umbrella pipeline.** A GitLab *pipeline* stays `status: running` while **any** job is still pending — including jobs unrelated to what you care about (e.g. a slow `test-calendar-smoke` queued after `deploy-staging` already failed). A background watcher that polls *pipeline* status therefore never fires (or fires far too late) even though the job you were waiting on finished minutes ago. Poll the specific **job's** status instead:
+```bash
+# get the job id once, then watch IT to a terminal state
+JID=$(glab api "projects/<id>/pipelines/<pid>/jobs?per_page=100" | jq -r '.[]|select(.name=="deploy-staging")|.id')
+# watcher loop (run in background): case "$(glab api projects/<id>/jobs/$JID | jq -r .status)" in success|failed|canceled) ... ;; esac
+```
+And do **not** then say "I'll hold until the watcher reports" — after firing a watcher, either keep doing other work (the completion notification brings you back) or set a guaranteed wake-up fallback, and **act on the notification the moment it arrives**. A watcher you don't return to is the same as no watcher. (Codified 2026-06-14 after a pipeline-keyed watcher silently never fired while `deploy-staging` had already failed.)
 
 **Draft → ready does not auto-trigger a pipeline.** Flipping an MR from draft to ready (`glab mr update <iid> --ready`) does not create a new pipeline. Trigger one explicitly:
 ```bash
