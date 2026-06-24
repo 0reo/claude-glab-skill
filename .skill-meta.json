@@ -1,8 +1,8 @@
 {
   "skill_name": "glab",
-  "usage_count": 6,
-  "uses_since_last_improvement": 1,
-  "last_improvement": "2026-03-17T20:59:52Z",
+  "usage_count": 67,
+  "uses_since_last_improvement": 2,
+  "last_improvement": "2026-05-26T18:01:17Z",
   "revision_chain": [],
   "stack_depth": 0,
   "queued_triggers": []
